@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <!-- lame.all.min.js is the working build (lame.min.js has the MPEGMode bug) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.all.min.js"></script>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background-color: #f2f2f7; color: #000; padding: 20px; display: flex; flex-direction: column; align-items: center; min-height: 90vh; }
+    .card { background: white; padding: 25px; border-radius: 20px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); width: 100%; max-width: 420px; text-align: center; margin-bottom: 20px; }
+    h2 { margin-top: 0; color: #ff3b30; font-size: 22px; font-weight: 900; }
+    #timer { font-size: 32px; font-weight: 700; margin-bottom: 12px; color: #1c1c1e; }
+    #formatLine { font-size: 12px; color: #8e8e93; margin-bottom: 18px; }
+    .mic-container { width: 80px; height: 80px; margin: 0 auto 20px; display: flex; align-items: center; justify-content: center; background: #f2f2f7; border-radius: 50%; cursor: pointer; }
+    .mic-icon { font-size: 30px; color: #ff3b30; }
+    .recording-active { background-color: #ff3b30; animation: pulse 1.5s infinite; }
+    .recording-active .mic-icon { color: white; }
+    .btn { border: none; padding: 15px; border-radius: 30px; font-size: 18px; font-weight: bold; width: 100%; cursor: pointer; display: block; margin: 10px auto; }
+    .btn-record { background-color: #ff3b30; color: white; }
+    .btn-pause { background-color: #ffcc00; color: black; display: none; }
+    .btn-resume { background-color: #34c759; color: white; display: none; }
+    .btn-stop { background-color: #1c1c1e; color: white; display: none; }
+    .btn-save { background-color: #007aff; margin-top: 10px; display: none; color: white; }
+    .btn-upload { background-color: #34c759; margin-top: 10px; display: none; color: white; }
+    .btn-recover { background-color: #ff9500; margin-bottom: 15px; display: none; color: white; border: none; padding: 10px; border-radius: 10px; width: 100%; font-weight: bold; cursor: pointer; }
+    #status { margin-top: 18px; font-weight: bold; font-size: 14px; color: #8e8e93; }
+    #warnLine { margin-top: 8px; font-size: 12px; color: #ff9500; display: none; font-weight: bold; }
+    #progressBarContainer { width: 100%; background-color: #e5e5ea; border-radius: 8px; margin-top: 15px; display: none; height: 6px; }
+    #progressBar { width: 0%; height: 100%; background-color: #34c759; border-radius: 8px; transition: width 0.2s; }
+    audio { width: 100%; margin-top: 12px; display: none; }
+    @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(255, 59, 48, 0.4); } 70% { box-shadow: 0 0 0 15px rgba(255, 59, 48, 0); } 100% { box-shadow: 0 0 0 0 rgba(255, 59, 48, 0.4); } }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 id="clientTitle">Record: Client</h2>
+    <button id="recoverBtn" class="btn-recover" onclick="recoverRecording()">⚠️ Recover Previous Recording</button>
+    <div id="recorderUI">
+      <div id="timer">00:00</div>
+      <div id="formatLine">Format: (not started)</div>
+      <div class="mic-container" id="micVisual" onclick="startRecordingFlow()">
+        <div class="mic-icon">●</div>
+      </div>
+      <button id="recordBtn" class="btn btn-record" onclick="startRecordingFlow()">Start Recording</button>
+      <button id="pauseBtn" class="btn btn-pause" onclick="manualPause()">Pause</button>
+      <button id="resumeBtn" class="btn btn-resume" onclick="resumeRecording()">Resume</button>
+      <button id="stopBtn" class="btn btn-stop" onclick="stopRecording()">Stop</button>
+      <audio id="preview" controls></audio>
+      <button id="saveBtn" class="btn btn-save" onclick="saveToPhone()">💾 Save to Phone</button>
+      <button id="uploadBtn" class="btn btn-upload" onclick="startUploadProcess()">☁️ Upload to Google Drive</button>
+    </div>
+    <div id="status">Ready</div>
+    <div id="warnLine">⚠️ Keep this screen ON and this page open while recording.</div>
+    <div id="progressBarContainer"><div id="progressBar"></div></div>
+  </div>
+
+  <script>
+    // ============================================================
+    // CONNECTION TO YOUR APPS SCRIPT BACKEND
+    // Paste your Web App URL (Deploy > Manage deployments > Web app URL)
+    // It looks like: https://script.google.com/macros/s/XXXXX/exec
+    // ============================================================
+    const SCRIPT_URL = "PASTE_YOUR_APPS_SCRIPT_EXEC_URL_HERE";
+
+    // Client + FUB person id come from the email link: ?pid=123&client=Name
+    const qs = new URLSearchParams(location.search);
+    const CLIENT_NAME = qs.get("client") || "Client";
+    const PID = qs.get("pid") || "0";
+    document.getElementById("clientTitle").textContent = "Record: " + CLIENT_NAME;
+    document.title = "Record: " + CLIENT_NAME;
+
+    // ================= AUDIO SETTINGS =================
+    // 32 kbps @ 16 kHz mono = good speech quality, ~14 MB/hour (~42 MB for 3 hrs).
+    // If you want the old ultra-tiny files back (~3.5 MB/hr, phone-quality),
+    // change TARGET_SAMPLE_RATE to 8000 and MP3_BITRATE to 8.
+    const TARGET_SAMPLE_RATE = 16000;
+    const MP3_BITRATE = 32;
+    const MAX_RECORD_HOURS = 3;               // auto-stop safety limit
+    const UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MB (must be a multiple of 256 KB)
+    const UPLOAD_MAX_RETRIES = 6;
+
+    // ================= GLOBALS =================
+    const DB_NAME = "AudioRecorderDB";
+    const DB_VERSION = 1;
+    const STORE_NAME = "chunks";
+    const META_LS_KEY = "meetingRecorder_meta_v1";
+    let db = null;
+
+    let mp3Encoder = null;
+    let mp3Chunks = [];
+    let mp3TotalBytes = 0;
+
+    let audioCtx = null;
+    let audioSource = null;
+    let processor = null;
+    let activeStream = null;
+    let wakeLock = null;
+
+    let inputSampleRate = 48000;   // read from the REAL AudioContext at runtime
+    let resamplePos = 0;           // fractional read position for the resampler
+    let resampleLastSample = 0;    // carry-over sample between callbacks
+    let pcmFifo = new Int16Array(0); // buffer so lamejs always gets 1152-sample blocks
+
+    let currentBlob = null;
+    let isRecording = false;
+    let isPaused = false;
+    let pausedByInterruption = false;
+    let resumeInProgress = false;
+    let startTime = 0;
+    let timerInterval = null;
+    let elapsedOffset = 0;
+
+    // ================= HELPERS =================
+    function setStatus(msg, ok = false) {
+      const el = document.getElementById("status");
+      el.textContent = msg;
+      el.style.color = ok ? "#34c759" : "#8e8e93";
+    }
+
+    function setFormatLine() {
+      document.getElementById("formatLine").textContent =
+        `Format: MP3 ${MP3_BITRATE}kbps @ ${TARGET_SAMPLE_RATE / 1000}kHz (mic runs at ${Math.round(inputSampleRate / 1000)}kHz)`;
+    }
+
+    function sanitizeFilenameBase(name) {
+      return (name || "Meeting").replace(/["']/g, "").replace(/[^\w\s-]/gi, "").trim().replace(/\s+/g, " ");
+    }
+
+    // Calls the Apps Script backend as a JSON API (replaces google.script.run,
+    // which only works inside Google's sandboxed iframe).
+    // text/plain body avoids a CORS preflight, which Apps Script can't answer.
+    async function apiCall(action, payload) {
+      const resp = await fetch(SCRIPT_URL, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ action: action, payload: payload }),
+        redirect: "follow"
+      });
+      if (!resp.ok) throw new Error("Backend HTTP " + resp.status);
+      const data = await resp.json();
+      if (data && data.error) throw new Error(data.error);
+      return data.result;
+    }
+
+    function fmtMB(bytes) { return (bytes / 1048576).toFixed(1) + " MB"; }
+
+    // ================= INDEXED DB (crash recovery) =================
+    (function openDb() {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = (e) => {
+        const dbx = e.target.result;
+        if (!dbx.objectStoreNames.contains(STORE_NAME)) dbx.createObjectStore(STORE_NAME, { autoIncrement: true });
+      };
+      req.onsuccess = (e) => { db = e.target.result; checkForCrashData(); };
+      req.onerror = () => { db = null; };
+    })();
+
+    function saveChunkToDb(chunk) {
+      if (!db || !chunk || !chunk.size) return;
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).add(chunk);
+      } catch (e) {}
+    }
+
+    function clearDb() {
+      if (db) {
+        try {
+          const tx = db.transaction(STORE_NAME, "readwrite");
+          tx.objectStore(STORE_NAME).clear();
+        } catch (e) {}
+      }
+      localStorage.removeItem(META_LS_KEY);
+      document.getElementById("recoverBtn").style.display = "none";
+    }
+
+    function checkForCrashData() {
+      if (!db) return;
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).count();
+      req.onsuccess = () => {
+        if (req.result > 0 && !!localStorage.getItem(META_LS_KEY)) {
+          document.getElementById("recoverBtn").style.display = "block";
+        }
+      };
+    }
+
+    function hasCrashData() {
+      return document.getElementById("recoverBtn").style.display === "block";
+    }
+
+    async function recoverRecording() {
+      if (!db) return;
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => {
+        const dbChunks = req.result || [];
+        if (!dbChunks.length) return;
+        mp3Chunks = dbChunks.slice();
+        currentBlob = new Blob(mp3Chunks, { type: "audio/mpeg" });
+        showPostOptions();
+        attachPreview();
+        document.getElementById("recoverBtn").style.display = "none";
+        setStatus("✅ Recovered recording (" + fmtMB(currentBlob.size) + "). Ready to Upload.");
+      };
+    }
+
+    // ================= INTERRUPTION HANDLING =================
+    async function requestWakeLock() {
+      try {
+        if ("wakeLock" in navigator) {
+          wakeLock = await navigator.wakeLock.request("screen");
+          // Wake locks are silently released when the page is hidden —
+          // we re-request in handleAppVisible().
+          wakeLock.addEventListener("release", () => { wakeLock = null; });
+        }
+      } catch (err) { /* not fatal */ }
+    }
+
+    async function handleAppVisible() {
+      if (document.visibilityState !== "visible") return;
+      // Re-acquire wake lock any time we come back while recording
+      if (isRecording && !wakeLock) requestWakeLock();
+      // Auto-resume ONLY if the pause was caused by an interruption (call, Siri, lock)
+      if (isRecording && isPaused && pausedByInterruption) {
+        setStatus("Call ended — attempting auto-resume...");
+        await resumeRecording();
+      }
+    }
+    document.addEventListener("visibilitychange", handleAppVisible);
+    window.addEventListener("focus", handleAppVisible);
+    window.addEventListener("pageshow", handleAppVisible);
+
+    // Warn before closing the tab mid-recording
+    window.addEventListener("beforeunload", (e) => {
+      if (isRecording) { e.preventDefault(); e.returnValue = "Recording in progress!"; }
+    });
+
+    function watchContextState() {
+      if (!audioCtx) return;
+      audioCtx.onstatechange = () => {
+        // iOS Safari flips the context to "interrupted" on a phone call / Siri /
+        // screen lock. Treat it exactly like the mic track dying.
+        const s = audioCtx ? audioCtx.state : "";
+        if (isRecording && !isPaused && (s === "interrupted" || s === "suspended")) {
+          autoPause("📞 Interrupted (call/lock) — paused");
+        }
+      };
+    }
+
+    function setupTrackListeners(stream) {
+      if (!stream) return;
+      const track = stream.getAudioTracks()[0];
+      if (!track) return;
+      track.onended = () => { if (isRecording && !isPaused) autoPause("📞 Call detected — paused"); };
+      track.onmute  = () => { if (isRecording && !isPaused) autoPause("📞 Mic taken by system — paused"); };
+    }
+
+    // ================= AUDIO GRAPH =================
+    // FIX: We no longer ask the browser for an 8 kHz context (Safari ignores/mangles
+    // that, which corrupted pitch/speed). We take whatever REAL rate the device
+    // gives us (44.1k/48k), read it at runtime, and downsample ourselves with
+    // linear interpolation before feeding the MP3 encoder.
+    function processAudioBuffer(e) {
+      if (!isRecording || isPaused) return;
+
+      const input = e.inputBuffer.getChannelData(0);
+      const ratio = inputSampleRate / TARGET_SAMPLE_RATE;
+
+      // Linear-interpolation downsample with carry-over between callbacks
+      const out = [];
+      let pos = resamplePos;
+      while (pos < input.length) {
+        const i = Math.floor(pos);
+        const frac = pos - i;
+        const a = (i - 1 >= 0) ? input[i - 1] : resampleLastSample;
+        const b = input[i];
+        let sample = a + (b - a) * frac;
+        if (sample > 1) sample = 1; else if (sample < -1) sample = -1;
+        out.push(sample < 0 ? sample * 0x8000 : sample * 0x7FFF);
+        pos += ratio;
+      }
+      resamplePos = pos - input.length;
+      resampleLastSample = input[input.length - 1];
+
+      // Append to FIFO and encode in 1152-sample blocks (what LAME expects)
+      const merged = new Int16Array(pcmFifo.length + out.length);
+      merged.set(pcmFifo);
+      merged.set(Int16Array.from(out), pcmFifo.length);
+      pcmFifo = merged;
+
+      const BLOCK = 1152;
+      let offset = 0;
+      while (pcmFifo.length - offset >= BLOCK) {
+        const mp3buf = mp3Encoder.encodeBuffer(pcmFifo.subarray(offset, offset + BLOCK));
+        if (mp3buf.length > 0) {
+          const chunk = new Blob([mp3buf], { type: "audio/mpeg" });
+          mp3Chunks.push(chunk);
+          mp3TotalBytes += chunk.size;
+          saveChunkToDb(chunk);
+        }
+        offset += BLOCK;
+      }
+      pcmFifo = pcmFifo.slice(offset);
+    }
+
+    async function buildAudioGraph() {
+      // iOS Safari hint: declare recording intent BEFORE getUserMedia.
+      // Reduces "ambient" behavior + interruption weirdness. No-op elsewhere.
+      try { if (navigator.audioSession) navigator.audioSession.type = "play-and-record"; } catch (e) {}
+
+      activeStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true }
+      });
+
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state !== "running") { try { await audioCtx.resume(); } catch (e) {} }
+
+      // Read the TRUE rate — this can even CHANGE after a phone call on iOS,
+      // which is why we re-read it on every rebuild.
+      inputSampleRate = audioCtx.sampleRate || 48000;
+      resamplePos = 0;
+      resampleLastSample = 0;
+
+      audioSource = audioCtx.createMediaStreamSource(activeStream);
+      processor = audioCtx.createScriptProcessor(4096, 1, 1);
+      audioSource.connect(processor);
+      processor.connect(audioCtx.destination);
+      processor.onaudioprocess = processAudioBuffer;
+
+      setupTrackListeners(activeStream);
+      watchContextState();
+      setFormatLine();
+    }
+
+    function teardownAudioGraph() {
+      try { if (processor) { processor.disconnect(); processor.onaudioprocess = null; } } catch (e) {}
+      try { if (audioSource) audioSource.disconnect(); } catch (e) {}
+      try { if (activeStream) activeStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+      try { if (audioCtx) { audioCtx.onstatechange = null; audioCtx.close(); } } catch (e) {}
+      processor = null; audioSource = null; activeStream = null; audioCtx = null;
+    }
+
+    // ================= START / PAUSE / RESUME / STOP =================
+    async function startRecordingFlow() {
+      if (isRecording) return;
+
+      // FIX: don't silently destroy an unrecovered crashed recording
+      if (hasCrashData()) {
+        const ok = confirm("There is an unsaved previous recording. Starting a NEW recording will DELETE it. Continue?");
+        if (!ok) return;
+      }
+      clearDb();
+
+      mp3Encoder = new lamejs.Mp3Encoder(1, TARGET_SAMPLE_RATE, MP3_BITRATE);
+      mp3Chunks = [];
+      mp3TotalBytes = 0;
+      pcmFifo = new Int16Array(0);
+      elapsedOffset = 0;
+      currentBlob = null;
+
+      const preview = document.getElementById("preview");
+      preview.pause(); preview.style.display = "none"; preview.removeAttribute("src");
+
+      try {
+        await requestWakeLock();
+        await buildAudioGraph();
+
+        localStorage.setItem(META_LS_KEY, JSON.stringify({
+          recordedMimeType: "audio/mpeg", fileExtension: "mp3",
+          pid: PID, client: CLIENT_NAME, startedAt: Date.now()
+        }));
+
+        isRecording = true;
+        isPaused = false;
+        pausedByInterruption = false;
+        startTime = Date.now();
+        startTimer();
+        updateUI("recording");
+        document.getElementById("warnLine").style.display = "block";
+        setStatus("🔴 Recording...");
+      } catch (err) {
+        teardownAudioGraph();
+        setStatus("❌ Mic Error: " + err.message);
+      }
+    }
+
+    function autoPause(msg)   { pauseRecordingInternal(msg, true); }
+    function manualPause()    { pauseRecordingInternal("Paused", false); }
+
+    function pauseRecordingInternal(msg, byInterruption) {
+      if (!isRecording || isPaused) return;
+      isPaused = true;
+      pausedByInterruption = byInterruption;
+      clearInterval(timerInterval);
+      elapsedOffset += Date.now() - startTime;
+
+      // Disconnect so we never encode dead silence ("ghost recording")
+      try { if (processor) { processor.disconnect(); processor.onaudioprocess = null; } } catch (e) {}
+      try { if (audioSource) audioSource.disconnect(); } catch (e) {}
+      try { if (audioCtx && audioCtx.state === "running") audioCtx.suspend(); } catch (e) {}
+
+      updateUI("paused");
+      setStatus(msg);
+    }
+
+    async function resumeRecording() {
+      if (!isRecording || !isPaused || resumeInProgress) return;
+      resumeInProgress = true;
+      setStatus("Resuming...");
+
+      // A post-call context is usually dead on iOS — full teardown & rebuild
+      teardownAudioGraph();
+
+      try {
+        await buildAudioGraph();   // re-reads the (possibly changed) sample rate
+
+        isPaused = false;
+        pausedByInterruption = false;
+        startTime = Date.now();
+        startTimer();
+        updateUI("recording");
+        setStatus("🔴 Recording...");
+        requestWakeLock();
+
+        const resumeBtn = document.getElementById("resumeBtn");
+        resumeBtn.innerText = "Resume";
+        resumeBtn.style.backgroundColor = "#34c759";
+      } catch (e) {
+        // iOS blocks mic re-acquisition without a fresh user tap
+        isPaused = true;
+        updateUI("paused");
+        const resumeBtn = document.getElementById("resumeBtn");
+        resumeBtn.style.display = "block";
+        resumeBtn.innerText = "⚠️ TAP TO RESUME";
+        resumeBtn.style.backgroundColor = "red";
+        setStatus("TAP THE RESUME BUTTON NOW");
+        if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+      }
+      resumeInProgress = false;
+    }
+
+    function stopRecording() {
+      if (!isRecording) return;
+      isRecording = false;
+      isPaused = false;
+      clearInterval(timerInterval);
+      updateUI("stopped");
+      document.getElementById("warnLine").style.display = "none";
+      setStatus("Finishing file...");
+
+      // Encode whatever is left in the FIFO, then flush LAME
+      try {
+        if (pcmFifo.length > 0) {
+          const tail = mp3Encoder.encodeBuffer(pcmFifo);
+          if (tail.length > 0) { const c = new Blob([tail], { type: "audio/mpeg" }); mp3Chunks.push(c); mp3TotalBytes += c.size; saveChunkToDb(c); }
+          pcmFifo = new Int16Array(0);
+        }
+        const final = mp3Encoder.flush();
+        if (final.length > 0) { const c = new Blob([final], { type: "audio/mpeg" }); mp3Chunks.push(c); mp3TotalBytes += c.size; saveChunkToDb(c); }
+      } catch (e) {}
+
+      currentBlob = new Blob(mp3Chunks, { type: "audio/mpeg" });
+      teardownAudioGraph();
+      try { if (wakeLock) wakeLock.release(); } catch (e) {}
+      wakeLock = null;
+
+      attachPreview();
+      showPostOptions();
+      setStatus("✅ Ready (" + fmtMB(currentBlob.size) + "). Save or Upload.");
+    }
+
+    function attachPreview() {
+      if (!currentBlob) return;
+      const url = URL.createObjectURL(currentBlob);
+      const preview = document.getElementById("preview");
+      preview.src = url; preview.style.display = "block";
+    }
+
+    function saveToPhone() {
+      if (!currentBlob) return;
+      const url = URL.createObjectURL(currentBlob);
+      const a = document.createElement("a");
+      a.style.display = "none"; a.href = url;
+      a.download = `${sanitizeFilenameBase(CLIENT_NAME)}_Recording.mp3`;
+      document.body.appendChild(a); a.click();
+      setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 250);
+    }
+
+    // ================= UPLOAD (now survives network drops) =================
+    async function startUploadProcess() {
+      if (!currentBlob) return;
+      document.getElementById("uploadBtn").style.display = "none";
+      document.getElementById("saveBtn").style.display = "none";
+      document.getElementById("progressBarContainer").style.display = "block";
+      document.getElementById("progressBar").style.width = "0%";
+      setStatus("Requesting upload session...");
+
+      let session;
+      try {
+        session = await apiCall("session", {
+          personId: PID, clientName: CLIENT_NAME,
+          extension: "mp3", driveMimeType: "audio/mpeg", byteLength: currentBlob.size
+        });
+      } catch (e) {
+        setStatus("❌ Server error: " + e.message + " — tap Upload to retry.");
+        showPostOptions();
+        return;
+      }
+
+      let fileId;
+      try {
+        fileId = await uploadResumableInChunks(session.sessionUrl, currentBlob, "audio/mpeg");
+      } catch (e) {
+        setStatus("❌ Upload failed: " + e.message + " — tap Upload to retry.");
+        showPostOptions();
+        return;
+      }
+
+      setStatus("Uploaded. Finalizing + syncing to FUB...", true);
+      try {
+        const result = await apiCall("finalize", { fileId: fileId, personId: PID, info: { extension: "mp3", expectedSizeBytes: currentBlob.size } });
+        clearDb();
+        setStatus("✅ " + (result || "Upload Successful"), true);
+      } catch (e) {
+        // File IS in Drive at this point — only the rename/FUB note failed
+        clearDb();
+        setStatus("⚠️ Uploaded to Drive, but finalize failed: " + e.message, false);
+      }
+    }
+
+    async function uploadResumableInChunks(sessionUrl, blob, uploadMimeType) {
+      const total = blob.size;
+      let offset = 0;
+
+      while (offset < total) {
+        const end = Math.min(offset + UPLOAD_CHUNK_SIZE, total);
+        let attempt = 0;
+        let advanced = false;
+
+        while (!advanced) {
+          const result = await xhrPut(sessionUrl, blob.slice(offset, end), {
+            "Content-Type": uploadMimeType,
+            "Content-Range": `bytes ${offset}-${end - 1}/${total}`
+          }, (loaded) => {
+            const pct = Math.floor(((offset + loaded) / total) * 100);
+            document.getElementById("progressBar").style.width = pct + "%";
+            setStatus(`Uploading: ${pct}%`);
+          });
+
+          if (result.status === 200 || result.status === 201) {
+            return JSON.parse(result.responseText).id;
+          }
+          if (result.status === 308) {
+            const m = result.rangeHeader ? result.rangeHeader.match(/-(\d+)/) : null;
+            if (m) { offset = parseInt(m[1], 10) + 1; advanced = true; break; }
+            attempt++;
+          } else {
+            attempt++;
+          }
+
+          if (attempt >= UPLOAD_MAX_RETRIES) throw new Error("network — chunk failed " + attempt + "x");
+
+          // Network hiccup: back off, then ask Drive how much it actually has
+          const waitMs = Math.min(15000, 1000 * Math.pow(2, attempt));
+          setStatus(`⚠️ Connection hiccup — retrying in ${Math.round(waitMs / 1000)}s...`);
+          await new Promise(r => setTimeout(r, waitMs));
+
+          const probe = await xhrPut(sessionUrl, null, { "Content-Range": `bytes */${total}` }, () => {});
+          if (probe.status === 200 || probe.status === 201) return JSON.parse(probe.responseText).id;
+          if (probe.status === 308) {
+            const pm = probe.rangeHeader ? probe.rangeHeader.match(/-(\d+)/) : null;
+            offset = pm ? parseInt(pm[1], 10) + 1 : 0;
+            advanced = true; // recompute chunk bounds from the true offset
+          }
+        }
+      }
+      throw new Error("upload ended unexpectedly");
+    }
+
+    function xhrPut(url, body, headers, onProgress) {
+      return new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("PUT", url, true);
+        xhr.timeout = 120000;
+        for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
+        if (xhr.upload) xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded); };
+        xhr.onload   = () => resolve({ status: xhr.status, responseText: xhr.responseText, rangeHeader: xhr.getResponseHeader("Range") });
+        // FIX: these two were missing before — a dropped connection used to hang forever
+        xhr.onerror  = () => resolve({ status: 0, responseText: "", rangeHeader: null });
+        xhr.ontimeout = () => resolve({ status: 0, responseText: "", rangeHeader: null });
+        xhr.send(body);
+      });
+    }
+
+    // ================= UI =================
+    function startTimer() {
+      clearInterval(timerInterval);
+      timerInterval = setInterval(() => {
+        const diff = Date.now() - startTime + elapsedOffset;
+        const s = Math.floor(diff / 1000);
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const sec = s % 60;
+        document.getElementById("timer").innerText =
+          (h > 0 ? h + ":" : "") + m.toString().padStart(2, "0") + ":" + sec.toString().padStart(2, "0");
+
+        // Safety limits
+        const maxS = MAX_RECORD_HOURS * 3600;
+        if (s >= maxS) { setStatus("⏱️ " + MAX_RECORD_HOURS + "-hour limit reached — stopping."); stopRecording(); }
+        else if (s >= maxS - 600 && s % 60 === 0) { setStatus("⏱️ " + Math.ceil((maxS - s) / 60) + " min left before auto-stop"); }
+      }, 1000);
+    }
+
+    function updateUI(state) {
+      const btns = ["recordBtn", "pauseBtn", "resumeBtn", "stopBtn", "saveBtn", "uploadBtn"];
+      btns.forEach(b => document.getElementById(b).style.display = "none");
+      document.getElementById("micVisual").classList.toggle("recording-active", state === "recording");
+      if (state === "recording") { document.getElementById("stopBtn").style.display = "block"; document.getElementById("pauseBtn").style.display = "block"; }
+      else if (state === "paused") { document.getElementById("stopBtn").style.display = "block"; document.getElementById("resumeBtn").style.display = "block"; }
+      else if (state === "stopped") { document.getElementById("recordBtn").innerText = "Start New Recording"; document.getElementById("recordBtn").style.display = "block"; }
+    }
+
+    function showPostOptions() {
+      ["saveBtn", "uploadBtn", "recordBtn"].forEach(b => document.getElementById(b).style.display = "block");
+    }
+  </script>
+</body>
+</html>
