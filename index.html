@@ -49,15 +49,13 @@
       <button id="uploadBtn" class="btn btn-upload" onclick="startUploadProcess()">☁️ Upload to Google Drive</button>
     </div>
     <div id="status">Ready</div>
-    <div id="warnLine">⚠️ Keep this screen ON and this page open while recording.</div>
+    <div id="warnLine">⚠️ Keep this screen ON and this page open. Tip: turn on Do Not Disturb so calls can't interrupt.</div>
     <div id="progressBarContainer"><div id="progressBar"></div></div>
   </div>
 
   <script>
     // ============================================================
     // CONNECTION TO YOUR APPS SCRIPT BACKEND
-    // Paste your Web App URL (Deploy > Manage deployments > Web app URL)
-    // It looks like: https://script.google.com/macros/s/XXXXX/exec
     // ============================================================
     const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzoD8JRDGrEjH9PvwfCkA7S5PUPabJ0eAhm2RMUQUyA_rrjGebNpWQV3aq9Ku6GMKiw/exec";
 
@@ -105,6 +103,8 @@
     let isPaused = false;
     let pausedByInterruption = false;
     let resumeInProgress = false;
+    let interruptionWatchdog = null;   // retries auto-resume every 2.5s after a call
+    let resumeAlertShown = false;      // vibrate/red-button only once per interruption
     let startTime = 0;
     let timerInterval = null;
     let elapsedOffset = 0;
@@ -384,8 +384,25 @@
       }
     }
 
-    function autoPause(msg)   { pauseRecordingInternal(msg, true); }
-    function manualPause()    { pauseRecordingInternal("Paused", false); }
+    function autoPause(msg) {
+      pauseRecordingInternal(msg, true);
+      // WATCHDOG: keep trying to resume every 2.5s until the OS gives the mic
+      // back (call declined, or answered call just ended). This is what makes
+      // recovery automatic even if the user never leaves the page.
+      resumeAlertShown = false;
+      if (interruptionWatchdog) clearInterval(interruptionWatchdog);
+      interruptionWatchdog = setInterval(() => {
+        if (isRecording && isPaused && pausedByInterruption && !resumeInProgress) {
+          resumeRecording();
+        } else if (!isRecording || !isPaused) {
+          clearInterval(interruptionWatchdog); interruptionWatchdog = null;
+        }
+      }, 2500);
+    }
+    function manualPause() {
+      if (interruptionWatchdog) { clearInterval(interruptionWatchdog); interruptionWatchdog = null; }
+      pauseRecordingInternal("Paused", false);
+    }
 
     function pauseRecordingInternal(msg, byInterruption) {
       if (!isRecording || isPaused) return;
@@ -425,22 +442,27 @@
         const resumeBtn = document.getElementById("resumeBtn");
         resumeBtn.innerText = "Resume";
         resumeBtn.style.backgroundColor = "#34c759";
+        resumeAlertShown = false;
+        if (interruptionWatchdog) { clearInterval(interruptionWatchdog); interruptionWatchdog = null; }
       } catch (e) {
-        // iOS blocks mic re-acquisition without a fresh user tap
+        // Mic still held by the call — watchdog will retry in 2.5s.
+        // Show the manual button too (first failure only) as a fallback.
         isPaused = true;
         updateUI("paused");
         const resumeBtn = document.getElementById("resumeBtn");
         resumeBtn.style.display = "block";
         resumeBtn.innerText = "⚠️ TAP TO RESUME";
         resumeBtn.style.backgroundColor = "red";
-        setStatus("TAP THE RESUME BUTTON NOW");
-        if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+        setStatus("📞 On a call? Recording auto-resumes when it ends...");
+        if (!resumeAlertShown && navigator.vibrate) navigator.vibrate([200, 100, 200]);
+        resumeAlertShown = true;
       }
       resumeInProgress = false;
     }
 
     function stopRecording() {
       if (!isRecording) return;
+      if (interruptionWatchdog) { clearInterval(interruptionWatchdog); interruptionWatchdog = null; }
       isRecording = false;
       isPaused = false;
       clearInterval(timerInterval);
