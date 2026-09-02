@@ -105,6 +105,8 @@
     let resumeInProgress = false;
     let interruptionWatchdog = null;   // retries auto-resume every 2.5s after a call
     let resumeAlertShown = false;      // vibrate/red-button only once per interruption
+    let lastAudioTs = 0;               // heartbeat: when did real audio last arrive?
+    let stallMonitor = null;           // detects silent mic death (iOS ring kill)
     let startTime = 0;
     let timerInterval = null;
     let elapsedOffset = 0;
@@ -262,6 +264,7 @@
     // linear interpolation before feeding the MP3 encoder.
     function processAudioBuffer(e) {
       if (!isRecording || isPaused) return;
+      lastAudioTs = Date.now();  // heartbeat — proof the mic is actually alive
 
       const input = e.inputBuffer.getChannelData(0);
       const ratio = inputSampleRate / TARGET_SAMPLE_RATE;
@@ -330,6 +333,7 @@
       setupTrackListeners(activeStream);
       watchContextState();
       setFormatLine();
+      lastAudioTs = Date.now();  // fresh graph = fresh heartbeat
     }
 
     function teardownAudioGraph() {
@@ -375,6 +379,7 @@
         pausedByInterruption = false;
         startTime = Date.now();
         startTimer();
+        startStallMonitor();
         updateUI("recording");
         document.getElementById("warnLine").style.display = "block";
         setStatus("🔴 Recording...");
@@ -382,6 +387,22 @@
         teardownAudioGraph();
         setStatus("❌ Mic Error: " + err.message);
       }
+    }
+
+    // STALL MONITOR: iPhones sometimes kill the mic on an incoming ring WITHOUT
+    // firing any event — the UI looks like it's recording but no audio flows.
+    // This checks every second that real samples arrived within the last 3s;
+    // if not, we treat it as an interruption and the watchdog rebuilds the mic.
+    function startStallMonitor() {
+      if (stallMonitor) clearInterval(stallMonitor);
+      stallMonitor = setInterval(() => {
+        if (isRecording && !isPaused && lastAudioTs && (Date.now() - lastAudioTs > 3000)) {
+          autoPause("📞 Mic went silent (call?) — auto-recovering...");
+        }
+      }, 1000);
+    }
+    function stopStallMonitor() {
+      if (stallMonitor) { clearInterval(stallMonitor); stallMonitor = null; }
     }
 
     function autoPause(msg) {
@@ -435,6 +456,7 @@
         pausedByInterruption = false;
         startTime = Date.now();
         startTimer();
+        startStallMonitor();
         updateUI("recording");
         setStatus("🔴 Recording...");
         requestWakeLock();
@@ -463,6 +485,7 @@
     function stopRecording() {
       if (!isRecording) return;
       if (interruptionWatchdog) { clearInterval(interruptionWatchdog); interruptionWatchdog = null; }
+      stopStallMonitor();
       isRecording = false;
       isPaused = false;
       clearInterval(timerInterval);
